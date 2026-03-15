@@ -27,6 +27,7 @@ const pluginSdkSubpaths = [
   "diagnostics-otel",
   "diffs",
   "feishu",
+  "google-antigravity-auth",
   "google-gemini-cli-auth",
   "googlechat",
   "irc",
