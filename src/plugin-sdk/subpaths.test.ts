@@ -19,6 +19,10 @@ const bundledExtensionSubpathLoaders = [
   { id: "diffs", load: () => import("openclaw/plugin-sdk/diffs") },
   { id: "feishu", load: () => import("openclaw/plugin-sdk/feishu") },
   {
+    id: "google-antigravity-auth",
+    load: () => import("openclaw/plugin-sdk/google-antigravity-auth"),
+  },
+  {
     id: "google-gemini-cli-auth",
     load: () => import("openclaw/plugin-sdk/google-gemini-cli-auth"),
   },
