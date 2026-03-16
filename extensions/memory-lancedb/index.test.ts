@@ -40,7 +40,7 @@ function installTmpDirHarness(params: { prefix: string }) {
 }
 
 describe("memory plugin e2e", () => {
-  const { getDbPath } = installTmpDirHarness({ prefix: "openclaw-memory-test-" });
+  const { getDbPath, getTmpDir } = installTmpDirHarness({ prefix: "openclaw-memory-test-" });
 
   async function parseConfig(overrides: Record<string, unknown> = {}) {
     const { default: memoryPlugin } = await import("./index.js");
@@ -274,6 +274,609 @@ describe("memory plugin e2e", () => {
     expect(detectCategory("The server is running on port 3000")).toBe("fact");
     expect(detectCategory("Random note")).toBe("other");
   });
+  // ============================================================================
+  // memory_refresh tests
+  // ============================================================================
+
+  function buildMockApi(overrides: {
+    dbPath: string;
+    embeddingsCreate: ReturnType<typeof vi.fn>;
+    vectorSearch: ReturnType<typeof vi.fn>;
+    queryWhere: ReturnType<typeof vi.fn>;
+    tableAdd: ReturnType<typeof vi.fn>;
+    tableDelete: ReturnType<typeof vi.fn>;
+    // oxlint-disable-next-line typescript/no-explicit-any
+    registeredTools: any[];
+  }) {
+    return {
+      id: "memory-lancedb",
+      name: "Memory (LanceDB)",
+      source: "test",
+      config: {},
+      pluginConfig: {
+        embedding: {
+          apiKey: OPENAI_API_KEY,
+          model: "text-embedding-3-small",
+        },
+        dbPath: overrides.dbPath,
+        autoCapture: false,
+        autoRecall: false,
+      },
+      runtime: {},
+      logger: {
+        info: vi.fn(),
+        warn: vi.fn(),
+        error: vi.fn(),
+        debug: vi.fn(),
+      },
+      // oxlint-disable-next-line typescript/no-explicit-any
+      registerTool: (tool: any, opts: any) => {
+        overrides.registeredTools.push({ tool, opts });
+      },
+      registerCli: vi.fn(),
+      registerService: vi.fn(),
+      on: vi.fn(),
+      resolvePath: (p: string) => p,
+    };
+  }
+
+  test("memory_refresh search-only mode returns matches without writing to DB", async () => {
+    const embeddingsCreate = vi.fn(async () => ({
+      data: [{ embedding: [0.1, 0.2, 0.3] }],
+    }));
+    const tableAdd = vi.fn(async () => undefined);
+    const tableDelete = vi.fn(async () => undefined);
+
+    const mockSearchResults = [
+      {
+        id: "aaaaaaaa-0000-0000-0000-000000000001",
+        text: "Match one",
+        vector: [0.1, 0.2, 0.3],
+        importance: 0.8,
+        category: "fact",
+        createdAt: 1000,
+        _distance: 0.05,
+      },
+      {
+        id: "aaaaaaaa-0000-0000-0000-000000000002",
+        text: "Match two",
+        vector: [0.1, 0.2, 0.3],
+        importance: 0.7,
+        category: "preference",
+        createdAt: 1001,
+        _distance: 0.1,
+      },
+      {
+        id: "aaaaaaaa-0000-0000-0000-000000000003",
+        text: "Match three",
+        vector: [0.1, 0.2, 0.3],
+        importance: 0.6,
+        category: "other",
+        createdAt: 1002,
+        _distance: 0.2,
+      },
+    ];
+
+    const toArray = vi.fn(async () => mockSearchResults);
+    const limit = vi.fn(() => ({ toArray }));
+    const vectorSearch = vi.fn(() => ({ limit }));
+    const queryWhere = vi.fn();
+
+    vi.resetModules();
+    vi.doMock("openai", () => ({
+      default: class MockOpenAI {
+        embeddings = { create: embeddingsCreate };
+      },
+    }));
+    vi.doMock("@lancedb/lancedb", () => ({
+      connect: vi.fn(async () => ({
+        tableNames: vi.fn(async () => ["memories"]),
+        openTable: vi.fn(async () => ({
+          vectorSearch,
+          query: vi.fn(() => ({ where: queryWhere })),
+          countRows: vi.fn(async () => 3),
+          add: tableAdd,
+          delete: tableDelete,
+        })),
+      })),
+    }));
+
+    try {
+      const { default: memoryPlugin } = await import("./index.js");
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const registeredTools: any[] = [];
+      const mockApi = buildMockApi({
+        dbPath: getDbPath(),
+        embeddingsCreate,
+        vectorSearch,
+        queryWhere,
+        tableAdd,
+        tableDelete,
+        registeredTools,
+      });
+      // oxlint-disable-next-line typescript/no-explicit-any
+      memoryPlugin.register(mockApi as any);
+
+      const refreshTool = registeredTools.find((t) => t.opts?.name === "memory_refresh")?.tool;
+      expect(refreshTool).toBeDefined();
+
+      // Call without memoryId → search-only mode
+      const result = await refreshTool.execute("test-refresh-search", {
+        text: "user prefers dark theme",
+      });
+
+      expect(result.details.operation).toBe("search_only");
+      expect(result.details.matches).toHaveLength(3);
+      expect(result.details.matches[0]).toHaveProperty("similarity");
+      expect(result.details.matches[0].similarity).toBeGreaterThan(0);
+
+      // Verify nothing was written to the DB
+      expect(tableAdd).not.toHaveBeenCalled();
+      expect(tableDelete).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("openai");
+      vi.doUnmock("@lancedb/lancedb");
+      vi.resetModules();
+    }
+  });
+
+  test("memory_refresh atomic replace: old entry gone, new entry present, audit log written", async () => {
+    const existingId = "bbbbbbbb-0000-0000-0000-000000000001";
+    const existingEntry = {
+      id: existingId,
+      text: "Old memory text that will be replaced",
+      vector: [0.1, 0.2, 0.3],
+      importance: 0.7,
+      category: "fact",
+      createdAt: 1000,
+    };
+
+    const embeddingsCreate = vi.fn(async () => ({
+      data: [{ embedding: [0.15, 0.25, 0.35] }],
+    }));
+    const tableAdd = vi.fn(async () => undefined);
+    const tableDelete = vi.fn(async () => undefined);
+    const toArray = vi.fn(async () => [existingEntry]);
+    const queryWhere = vi.fn(() => ({ toArray }));
+    const searchToArray = vi.fn(async () => []);
+    const searchLimit = vi.fn(() => ({ toArray: searchToArray }));
+    const vectorSearch = vi.fn(() => ({ limit: searchLimit }));
+
+    vi.resetModules();
+    vi.doMock("openai", () => ({
+      default: class MockOpenAI {
+        embeddings = { create: embeddingsCreate };
+      },
+    }));
+    vi.doMock("@lancedb/lancedb", () => ({
+      connect: vi.fn(async () => ({
+        tableNames: vi.fn(async () => ["memories"]),
+        openTable: vi.fn(async () => ({
+          vectorSearch,
+          query: vi.fn(() => ({ where: queryWhere })),
+          countRows: vi.fn(async () => 1),
+          add: tableAdd,
+          delete: tableDelete,
+        })),
+      })),
+    }));
+
+    let auditLogPath: string | null = null;
+
+    try {
+      const { default: memoryPlugin } = await import("./index.js");
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const registeredTools: any[] = [];
+
+      // Use tmpDir for audit log by temporarily pointing homedir there
+      const originalHome = process.env.HOME;
+      process.env.HOME = getTmpDir();
+
+      // oxlint-disable-next-line typescript/no-explicit-any
+      let result: any;
+      try {
+        const mockApi = buildMockApi({
+          dbPath: getDbPath(),
+          embeddingsCreate,
+          vectorSearch,
+          queryWhere,
+          tableAdd,
+          tableDelete,
+          registeredTools,
+        });
+        // oxlint-disable-next-line typescript/no-explicit-any
+        memoryPlugin.register(mockApi as any);
+
+        const refreshTool = registeredTools.find((t) => t.opts?.name === "memory_refresh")?.tool;
+        expect(refreshTool).toBeDefined();
+
+        result = await refreshTool.execute("test-refresh-replace", {
+          text: "Updated memory text with new information",
+          category: "fact",
+          importance: 0.9,
+          memoryId: existingId,
+        });
+      } finally {
+        // Restore HOME in finally so it is always cleaned up even if execute()
+        // or an expect() inside the block throws (Fix 5).
+        if (originalHome !== undefined) {
+          process.env.HOME = originalHome;
+        } else {
+          delete process.env.HOME;
+        }
+      }
+
+      expect(result.details.operation).toBe("replaced");
+      expect(result.details.old_id).toBe(existingId);
+      expect(result.details.new_id).toBeDefined();
+      expect(result.details.old_text_preview).toContain("Old memory");
+
+      // Verify add was called for new entry (insert-before-delete)
+      expect(tableAdd).toHaveBeenCalledTimes(1);
+
+      // Verify delete was called for old entry (after successful insert)
+      expect(tableDelete).toHaveBeenCalledWith(`id = '${existingId}'`);
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const addCall = (tableAdd.mock.calls as any[][][])[0][0][0];
+      expect(addCall.text).toBe("Updated memory text with new information");
+      expect(addCall.importance).toBe(0.9);
+
+      // Check audit log was written
+      auditLogPath = `${getTmpDir()}/.openclaw/memory/refresh-audit.jsonl`;
+      const auditContent = await import("node:fs/promises").then((fs) =>
+        fs.readFile(auditLogPath!, "utf8").catch(() => null),
+      );
+      expect(auditContent).not.toBeNull();
+      const auditLine = JSON.parse(auditContent!.trim());
+      expect(auditLine.operation).toBe("replaced");
+      expect(auditLine.old_id).toBe(existingId);
+      expect(auditLine.new_id).toBeDefined();
+      expect(auditLine.old_text).toContain("Old memory");
+      expect(auditLine.new_text).toContain("Updated memory");
+      expect(auditLine.ts).toBeGreaterThan(0);
+    } finally {
+      vi.doUnmock("openai");
+      vi.doUnmock("@lancedb/lancedb");
+      vi.resetModules();
+    }
+  });
+
+  test("memory_refresh replace with non-existent ID returns error without creating entry", async () => {
+    const nonExistentId = "cccccccc-0000-0000-0000-000000000001";
+
+    const embeddingsCreate = vi.fn(async () => ({
+      data: [{ embedding: [0.1, 0.2, 0.3] }],
+    }));
+    const tableAdd = vi.fn(async () => undefined);
+    const tableDelete = vi.fn(async () => undefined);
+    const toArray = vi.fn(async () => []); // empty → not found
+    const queryWhere = vi.fn(() => ({ toArray }));
+    const vectorSearch = vi.fn(() => ({
+      limit: vi.fn(() => ({ toArray: vi.fn(async () => []) })),
+    }));
+
+    vi.resetModules();
+    vi.doMock("openai", () => ({
+      default: class MockOpenAI {
+        embeddings = { create: embeddingsCreate };
+      },
+    }));
+    vi.doMock("@lancedb/lancedb", () => ({
+      connect: vi.fn(async () => ({
+        tableNames: vi.fn(async () => ["memories"]),
+        openTable: vi.fn(async () => ({
+          vectorSearch,
+          query: vi.fn(() => ({ where: queryWhere })),
+          countRows: vi.fn(async () => 0),
+          add: tableAdd,
+          delete: tableDelete,
+        })),
+      })),
+    }));
+
+    try {
+      const { default: memoryPlugin } = await import("./index.js");
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const registeredTools: any[] = [];
+      const mockApi = buildMockApi({
+        dbPath: getDbPath(),
+        embeddingsCreate,
+        vectorSearch,
+        queryWhere,
+        tableAdd,
+        tableDelete,
+        registeredTools,
+      });
+      // oxlint-disable-next-line typescript/no-explicit-any
+      memoryPlugin.register(mockApi as any);
+
+      const refreshTool = registeredTools.find((t) => t.opts?.name === "memory_refresh")?.tool;
+      expect(refreshTool).toBeDefined();
+
+      const result = await refreshTool.execute("test-refresh-notfound", {
+        text: "This text won't be stored",
+        memoryId: nonExistentId,
+      });
+
+      expect(result.details.operation).toBe("error");
+      expect(result.details.error).toBe("not_found");
+      expect(result.details.memoryId).toBe(nonExistentId);
+
+      // Verify nothing was written or deleted
+      expect(tableAdd).not.toHaveBeenCalled();
+      expect(tableDelete).not.toHaveBeenCalled();
+
+      // Verify the embedding API was not called — a stale/invalid memoryId
+      // should short-circuit before incurring an embedding round-trip (Fix 3).
+      expect(embeddingsCreate).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("openai");
+      vi.doUnmock("@lancedb/lancedb");
+      vi.resetModules();
+    }
+  });
+
+  test("memory_refresh insert failure: original is untouched when insert fails", async () => {
+    const existingId = "dddddddd-0000-0000-0000-000000000001";
+    const existingEntry = {
+      id: existingId,
+      text: "Original memory that must be preserved",
+      vector: [0.1, 0.2, 0.3],
+      importance: 0.8,
+      category: "fact",
+      createdAt: 1000,
+    };
+
+    const embeddingsCreate = vi.fn(async () => ({
+      data: [{ embedding: [0.15, 0.25, 0.35] }],
+    }));
+    const tableDelete = vi.fn(async () => undefined);
+    const toArray = vi.fn(async () => [existingEntry]);
+    const queryWhere = vi.fn(() => ({ toArray }));
+    const vectorSearch = vi.fn(() => ({
+      limit: vi.fn(() => ({ toArray: vi.fn(async () => []) })),
+    }));
+
+    const tableAdd = vi.fn(async () => {
+      throw new Error("Simulated insert failure");
+    });
+
+    vi.resetModules();
+    vi.doMock("openai", () => ({
+      default: class MockOpenAI {
+        embeddings = { create: embeddingsCreate };
+      },
+    }));
+    vi.doMock("@lancedb/lancedb", () => ({
+      connect: vi.fn(async () => ({
+        tableNames: vi.fn(async () => ["memories"]),
+        openTable: vi.fn(async () => ({
+          vectorSearch,
+          query: vi.fn(() => ({ where: queryWhere })),
+          countRows: vi.fn(async () => 1),
+          add: tableAdd,
+          delete: tableDelete,
+        })),
+      })),
+    }));
+
+    try {
+      const { default: memoryPlugin } = await import("./index.js");
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const registeredTools: any[] = [];
+      const mockApi = buildMockApi({
+        dbPath: getDbPath(),
+        embeddingsCreate,
+        vectorSearch,
+        queryWhere,
+        tableAdd,
+        tableDelete,
+        registeredTools,
+      });
+      // oxlint-disable-next-line typescript/no-explicit-any
+      memoryPlugin.register(mockApi as any);
+
+      const refreshTool = registeredTools.find((t) => t.opts?.name === "memory_refresh")?.tool;
+      expect(refreshTool).toBeDefined();
+
+      const result = await refreshTool.execute("test-refresh-insert-fail", {
+        text: "New text that will fail to insert",
+        memoryId: existingId,
+      });
+
+      expect(result.details.operation).toBe("error");
+      expect(result.details.error).toBe("insert_failed");
+      // Insert-before-delete: insert failed so delete was never called.
+      // Original is untouched — restored_id is the original ID.
+      expect(result.details.restored_id).toBe(existingId);
+      expect(tableAdd).toHaveBeenCalledTimes(1);
+      expect(tableDelete).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock("openai");
+      vi.doUnmock("@lancedb/lancedb");
+      vi.resetModules();
+    }
+  });
+
+  test("memory_refresh replace inherits category and importance from existing when not provided", async () => {
+    const existingId = "eeeeeeee-0000-0000-0000-000000000001";
+    const existingEntry = {
+      id: existingId,
+      text: "Old memory text",
+      vector: [0.1, 0.2, 0.3],
+      importance: 0.9, // non-default, to verify it is inherited
+      category: "decision" as const, // non-default, to verify it is inherited
+      createdAt: 1000,
+    };
+
+    const embeddingsCreate = vi.fn(async () => ({
+      data: [{ embedding: [0.15, 0.25, 0.35] }],
+    }));
+    const tableAdd = vi.fn(async () => undefined);
+    const tableDelete = vi.fn(async () => undefined);
+    const toArray = vi.fn(async () => [existingEntry]);
+    const queryWhere = vi.fn(() => ({ toArray }));
+    const vectorSearch = vi.fn(() => ({
+      limit: vi.fn(() => ({ toArray: vi.fn(async () => []) })),
+    }));
+
+    vi.resetModules();
+    vi.doMock("openai", () => ({
+      default: class MockOpenAI {
+        embeddings = { create: embeddingsCreate };
+      },
+    }));
+    vi.doMock("@lancedb/lancedb", () => ({
+      connect: vi.fn(async () => ({
+        tableNames: vi.fn(async () => ["memories"]),
+        openTable: vi.fn(async () => ({
+          vectorSearch,
+          query: vi.fn(() => ({ where: queryWhere })),
+          countRows: vi.fn(async () => 1),
+          add: tableAdd,
+          delete: tableDelete,
+        })),
+      })),
+    }));
+
+    try {
+      const { default: memoryPlugin } = await import("./index.js");
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const registeredTools: any[] = [];
+      const mockApi = buildMockApi({
+        dbPath: getDbPath(),
+        embeddingsCreate,
+        vectorSearch,
+        queryWhere,
+        tableAdd,
+        tableDelete,
+        registeredTools,
+      });
+      // oxlint-disable-next-line typescript/no-explicit-any
+      memoryPlugin.register(mockApi as any);
+
+      const refreshTool = registeredTools.find((t) => t.opts?.name === "memory_refresh")?.tool;
+      expect(refreshTool).toBeDefined();
+
+      // Call with only text — omit category and importance entirely (Fix 2).
+      const result = await refreshTool.execute("test-refresh-inherit", {
+        text: "Updated text only — no category or importance supplied",
+        memoryId: existingId,
+      });
+
+      expect(result.details.operation).toBe("replaced");
+
+      // The new entry must carry over the original category and importance.
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const addCall = (tableAdd.mock.calls as any[][][])[0][0][0];
+      expect(addCall.text).toBe("Updated text only — no category or importance supplied");
+      expect(addCall.category).toBe("decision"); // inherited from existingEntry
+      expect(addCall.importance).toBe(0.9); // inherited from existingEntry
+    } finally {
+      vi.doUnmock("openai");
+      vi.doUnmock("@lancedb/lancedb");
+      vi.resetModules();
+    }
+  });
+
+  test("memory_refresh concurrent replace calls on same ID serialize: operations do not interleave", async () => {
+    const existingId = "ffffffff-0000-0000-0000-000000000001";
+    const existingEntry = {
+      id: existingId,
+      text: "Original text",
+      vector: [0.1, 0.2, 0.3],
+      importance: 0.7,
+      category: "fact",
+      createdAt: 1000,
+    };
+
+    const callLog: string[] = [];
+
+    const embeddingsCreate = vi.fn(async () => ({
+      data: [{ embedding: [0.1, 0.2, 0.3] }],
+    }));
+
+    // Static mock: getById always returns the entry so both concurrent
+    // calls can succeed even after the first one "deletes" it.
+    const toArray = vi.fn(async () => [existingEntry]);
+    const queryWhere = vi.fn(() => ({ toArray }));
+    const vectorSearch = vi.fn(() => ({
+      limit: vi.fn(() => ({ toArray: vi.fn(async () => []) })),
+    }));
+    const tableAdd = vi.fn(async () => { callLog.push("add"); });
+    const tableDelete = vi.fn(async () => { callLog.push("delete"); });
+
+    vi.resetModules();
+    vi.doMock("openai", () => ({
+      default: class MockOpenAI {
+        embeddings = { create: embeddingsCreate };
+      },
+    }));
+    vi.doMock("@lancedb/lancedb", () => ({
+      connect: vi.fn(async () => ({
+        tableNames: vi.fn(async () => ["memories"]),
+        openTable: vi.fn(async () => ({
+          vectorSearch,
+          query: vi.fn(() => ({ where: queryWhere })),
+          countRows: vi.fn(async () => 1),
+          add: tableAdd,
+          delete: tableDelete,
+        })),
+      })),
+    }));
+
+    try {
+      const { default: memoryPlugin } = await import("./index.js");
+      // oxlint-disable-next-line typescript/no-explicit-any
+      const registeredTools: any[] = [];
+      const mockApi = buildMockApi({
+        dbPath: getDbPath(),
+        embeddingsCreate,
+        vectorSearch,
+        queryWhere,
+        tableAdd,
+        tableDelete,
+        registeredTools,
+      });
+      // oxlint-disable-next-line typescript/no-explicit-any
+      memoryPlugin.register(mockApi as any);
+
+      const refreshTool = registeredTools.find((t) => t.opts?.name === "memory_refresh")?.tool;
+      expect(refreshTool).toBeDefined();
+
+      // Fire two replace calls simultaneously on the same memoryId.
+      const [result1, result2] = await Promise.all([
+        refreshTool.execute("concurrent-call-1", { text: "Update A", memoryId: existingId }),
+        refreshTool.execute("concurrent-call-2", { text: "Update B", memoryId: existingId }),
+      ]);
+
+      // Both calls complete successfully (static mock always returns entry).
+      expect(result1).toBeDefined();
+      expect(result2).toBeDefined();
+      expect(result1.details.operation).toBe("replaced");
+      expect(result2.details.operation).toBe("replaced");
+
+      // Both operations ran: 2 adds and 2 deletes total.
+      expect(callLog).toHaveLength(4);
+      expect(callLog.filter((op) => op === "add")).toHaveLength(2);
+      expect(callLog.filter((op) => op === "delete")).toHaveLength(2);
+
+      // Serialization invariant: each add must be immediately followed by its
+      // own delete (no two adds without an intervening delete).
+      // Correct (serialized): add,delete,add,delete.
+      // Wrong (interleaved): add,add,delete,delete.
+      for (let i = 0; i < callLog.length - 1; i++) {
+        if (callLog[i] === "add") {
+          expect(callLog[i + 1]).toBe("delete");
+        }
+      }
+    } finally {
+      vi.doUnmock("openai");
+      vi.doUnmock("@lancedb/lancedb");
+      vi.resetModules();
+    }
+  });
+
 });
 
 // Live tests that require OpenAI API key and actually use LanceDB
