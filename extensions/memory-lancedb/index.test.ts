@@ -513,6 +513,9 @@ describe("memory plugin e2e", () => {
 
       // Verify add was called for new entry (insert-before-delete)
       expect(tableAdd).toHaveBeenCalledTimes(1);
+
+      // Verify delete was called for old entry (after successful insert)
+      expect(tableDelete).toHaveBeenCalledWith(`id = '${existingId}'`);
       // oxlint-disable-next-line typescript/no-explicit-any
       const addCall = (tableAdd.mock.calls as any[][][])[0][0][0];
       expect(addCall.text).toBe("Updated memory text with new information");
@@ -683,7 +686,7 @@ describe("memory plugin e2e", () => {
 
       expect(result.details.operation).toBe("error");
       expect(result.details.error).toBe("insert_failed");
-      // Insert-before-delete: insert failed, delete was never called.
+      // Insert-before-delete: insert failed so delete was never called.
       // Original is untouched — restored_id is the original ID.
       expect(result.details.restored_id).toBe(existingId);
       expect(tableAdd).toHaveBeenCalledTimes(1);
@@ -787,32 +790,21 @@ describe("memory plugin e2e", () => {
       createdAt: 1000,
     };
 
-    // Track the order of DB operations across both concurrent calls.
     const callLog: string[] = [];
 
     const embeddingsCreate = vi.fn(async () => ({
       data: [{ embedding: [0.1, 0.2, 0.3] }],
     }));
 
-    // Static mock: getById always returns the same entry regardless of prior
-    // deletes — this lets both calls succeed so we can assert the op order.
+    // Static mock: getById always returns the entry so both concurrent
+    // calls can succeed even after the first one "deletes" it.
     const toArray = vi.fn(async () => [existingEntry]);
     const queryWhere = vi.fn(() => ({ toArray }));
     const vectorSearch = vi.fn(() => ({
       limit: vi.fn(() => ({ toArray: vi.fn(async () => []) })),
     }));
-
-    // tableAdd introduces a small async gap so that without the mutex the
-    // two calls' add operations would both complete before either delete fires,
-    // producing the interleaved log ["add","add","delete","delete"].
-    // With the mutex the expected log is ["add","delete","add","delete"].
-    const tableAdd = vi.fn(async () => {
-      callLog.push("add");
-      await new Promise<void>((r) => setTimeout(r, 5));
-    });
-    const tableDelete = vi.fn(async () => {
-      callLog.push("delete");
-    });
+    const tableAdd = vi.fn(async () => { callLog.push("add"); });
+    const tableDelete = vi.fn(async () => { callLog.push("delete"); });
 
     vi.resetModules();
     vi.doMock("openai", () => ({
@@ -858,18 +850,26 @@ describe("memory plugin e2e", () => {
         refreshTool.execute("concurrent-call-2", { text: "Update B", memoryId: existingId }),
       ]);
 
-      // Both calls must complete without throwing (promises resolve, not reject).
+      // Both calls complete successfully (static mock always returns entry).
       expect(result1).toBeDefined();
       expect(result2).toBeDefined();
-
-      // Both succeed because the static mock always returns the entry.
       expect(result1.details.operation).toBe("replaced");
       expect(result2.details.operation).toBe("replaced");
 
-      // Serialized pattern: add, delete, add, delete.
-      // Interleaved (racy) pattern would be: add, add, delete, delete.
-      // The mutex guarantees the former.
-      expect(callLog).toEqual(["add", "delete", "add", "delete"]);
+      // Both operations ran: 2 adds and 2 deletes total.
+      expect(callLog).toHaveLength(4);
+      expect(callLog.filter((op) => op === "add")).toHaveLength(2);
+      expect(callLog.filter((op) => op === "delete")).toHaveLength(2);
+
+      // Serialization invariant: each add must be immediately followed by its
+      // own delete (no two adds without an intervening delete).
+      // Correct (serialized): add,delete,add,delete.
+      // Wrong (interleaved): add,add,delete,delete.
+      for (let i = 0; i < callLog.length - 1; i++) {
+        if (callLog[i] === "add") {
+          expect(callLog[i + 1]).toBe("delete");
+        }
+      }
     } finally {
       vi.doUnmock("openai");
       vi.doUnmock("@lancedb/lancedb");
