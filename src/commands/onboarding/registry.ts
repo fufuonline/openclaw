@@ -2,7 +2,6 @@ import { discordOnboardingAdapter } from "../../../extensions/discord/src/setup-
 import { imessageOnboardingAdapter } from "../../../extensions/imessage/src/onboarding.js";
 import { signalOnboardingAdapter } from "../../../extensions/signal/src/onboarding.js";
 import { slackOnboardingAdapter } from "../../../extensions/slack/src/setup-surface.js";
-import { telegramOnboardingAdapter } from "../../../extensions/telegram/src/setup-surface.js";
 import { whatsappOnboardingAdapter } from "../../../extensions/whatsapp/src/onboarding.js";
 import { listChannelSetupPlugins } from "../../channels/plugins/setup-registry.js";
 import { buildChannelOnboardingAdapterFromSetupWizard } from "../../channels/plugins/setup-wizard.js";
@@ -10,7 +9,6 @@ import type { ChannelChoice } from "../onboard-types.js";
 import type { ChannelOnboardingAdapter } from "./types.js";
 
 const BUILTIN_ONBOARDING_ADAPTERS: ChannelOnboardingAdapter[] = [
-  telegramOnboardingAdapter,
   whatsappOnboardingAdapter,
   discordOnboardingAdapter,
   slackOnboardingAdapter,
