@@ -600,7 +600,7 @@ const memoryPlugin = {
                 : `Found ${matches.length} similar memories:\n\n${matches
                     .map(
                       (m, i) =>
-                        `${i + 1}. [${m.id.slice(0, 8)}] (${(m.similarity * 100).toFixed(0)}%) ${m.text}`,
+                        `${i + 1}. [${m.id}] (${(m.similarity * 100).toFixed(0)}%) ${m.text}`,
                     )
                     .join("\n")}`;
 
@@ -618,7 +618,15 @@ const memoryPlugin = {
           // serialize correctly (no interleaved delete/insert races).
           // ------------------------------------------------------------------
           return withMemoryLock(memoryId, async () => {
-            const existing = await db.getById(memoryId);
+            let existing: MemoryEntry | null;
+            try {
+              existing = await db.getById(memoryId);
+            } catch {
+              return {
+                content: [{ type: "text", text: `Invalid memory ID format: ${memoryId}` }],
+                details: { operation: "error", error: "invalid_id", memoryId },
+              };
+            }
             if (!existing) {
               return {
                 content: [{ type: "text", text: `Memory ${memoryId} not found.` }],
@@ -635,13 +643,9 @@ const memoryPlugin = {
             const vector = await embeddings.embed(text);
             const oldTextPreview = existing.text.slice(0, 80);
 
-            // Delete the old entry
-            await db.delete(memoryId);
-
-            // Insert new entry — with best-effort rollback on failure
+            // Insert new entry FIRST, then delete old — so a crash between
+            // the two operations leaves a duplicate rather than data loss.
             let newEntry: MemoryEntry;
-            let rollbackWarning: string | undefined;
-
             try {
               newEntry = await db.store({
                 text,
@@ -650,31 +654,24 @@ const memoryPlugin = {
                 category: resolvedCategory,
               });
             } catch (insertErr) {
-              // Best-effort rollback: restore the original entry with its
-              // original ID so callers are never left with a stale reference
-              // to a non-existent ID (Fix 1).
-              let rollbackSucceeded = false;
-              try {
-                await db.storeRaw(existing);
-                rollbackSucceeded = true;
-                rollbackWarning = `Insert failed; original restored with original ID ${existing.id}. Insert error: ${String(insertErr)}`;
-              } catch (rollbackErr) {
-                rollbackWarning = `Insert failed AND rollback failed (DATA LOSS POSSIBLE). Insert: ${String(insertErr)}. Rollback: ${String(rollbackErr)}`;
-              }
+              // Insert failed; original entry is untouched — no rollback needed.
               return {
-                content: [{ type: "text", text: `Replace failed: ${rollbackWarning}` }],
+                content: [{ type: "text", text: `Replace failed: could not store new entry. ${String(insertErr)}` }],
                 details: {
                   operation: "error",
                   error: "insert_failed",
                   success: false,
-                  rollbackWarning,
-                  // Only populate restored_id when the rollback actually succeeded.
-                  // If rollback also failed, the row is gone — omit restored_id so
-                  // callers are not misled into treating a failed recovery as
-                  // successful.
-                  ...(rollbackSucceeded ? { restored_id: existing.id } : { restored_id: null }),
+                  restored_id: existing.id,
                 },
               };
+            }
+
+            // New entry stored successfully — now delete the old one.
+            try {
+              await db.delete(memoryId);
+            } catch (deleteErr) {
+              // Delete failed but new entry exists — duplicate, not data loss.
+              api.logger.warn(`memory-lancedb: old entry ${memoryId} delete failed after successful insert of ${newEntry.id}: ${String(deleteErr)}`);
             }
 
             // Compute similarity using 1/(1+L2) — the same metric used by
@@ -711,7 +708,7 @@ const memoryPlugin = {
               content: [
                 {
                   type: "text",
-                  text: `Replaced memory ${memoryId.slice(0, 8)}… → ${newEntry.id.slice(0, 8)}…\n\nOld: "${oldTextPreview}"\nNew: "${text.slice(0, 80)}"`,
+                  text: `Replaced memory ${memoryId} → ${newEntry.id}\n\nOld: "${oldTextPreview}"\nNew: "${text.slice(0, 80)}"`,
                 },
               ],
               details: {
